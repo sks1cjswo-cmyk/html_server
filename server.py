@@ -9,16 +9,16 @@ http://<내 IP>:<포트> 로 접속해서 볼 수 있게 해주는 서버.
 - 파일을 추가/삭제하면 메뉴가 자동 갱신 (10초 주기)
 - HTML이 참조하는 css/js/이미지도 상대경로로 함께 서빙
 - 마크다운(.md)은 보기 좋게 렌더링해서 표시 (원문은 주소 뒤 ?raw=1)
-- 선택: 비밀번호 보호 (--password)
+- 선택: 비밀번호 보호 (--password) — 접속하면 비밀번호 입력 화면이 뜸
 
 사용법:
     python server.py                      # 기본: 포트 8000, ./resources 폴더
     python server.py --port 9000
     python server.py --dir "D:\\my_pages"
-    python server.py --password 1234      # 접속 시 비밀번호 요구 (아이디는 아무거나)
+    python server.py --password 1234      # 접속 시 비밀번호 화면 표시
 """
 import argparse
-import base64
+import hashlib
 import hmac
 import html
 import json
@@ -28,6 +28,7 @@ import re
 import shutil
 import socket
 import sys
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -53,7 +54,7 @@ for ext, mt in {
 }.items():
     mimetypes.add_type(mt, ext)
 
-CONFIG = {"root": None, "user": "", "password": ""}
+CONFIG = {"root": None, "password": ""}
 
 
 def scan_files():
@@ -399,6 +400,55 @@ MD_TEMPLATE = r"""<!doctype html>
 </html>
 """
 
+COOKIE_NAME = "hs_session"
+
+
+def session_token():
+    # 비밀번호에서 만든 토큰 → 서버를 재시작해도 로그인 유지, 비밀번호를 바꾸면 모두 다시 로그인
+    return hmac.new(CONFIG["password"].encode("utf-8"), b"html-share-session-v1", hashlib.sha256).hexdigest()
+
+
+def safe_next(url):
+    # 로그인 후 이동할 주소는 이 서버 안의 경로만 허용
+    if not url.startswith("/") or url.startswith("//") or url.startswith("/\\"):
+        return "/"
+    return url
+
+
+LOGIN_HTML = r"""<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTML Share · 로그인</title>
+<style>
+  :root{--bg:#f6f6f4;--panel:#fff;--line:#e4e4e0;--text:#1f1f1d;--muted:#777570;--accent:#2f5bd3}
+  @media (prefers-color-scheme:dark){:root{--bg:#18181a;--panel:#1f1f22;--line:#2e2e33;--text:#ececec;--muted:#9a9aa0;--accent:#8aa8ff}}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--text);font-family:-apple-system,"Segoe UI","Malgun Gothic","Apple SD Gothic Neo",sans-serif;padding:20px}
+  form{width:100%;max-width:340px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:32px 28px}
+  h1{font-size:20px;margin:0 0 6px}
+  p.sub{color:var(--muted);font-size:14px;margin:0 0 22px}
+  input{width:100%;padding:13px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);font-size:16px;outline:none}
+  input:focus{border-color:var(--accent)}
+  button{width:100%;margin-top:12px;padding:13px;border:0;border-radius:10px;background:var(--accent);color:#fff;font-size:15px;font-weight:600;cursor:pointer}
+  .err{color:#d93025;font-size:13px;margin:10px 0 0}
+</style>
+</head>
+<body>
+<form method="post" action="/login">
+  <h1>📄 HTML Share</h1>
+  <p class="sub">비밀번호를 입력하세요</p>
+  <input type="hidden" name="next" value="{{NEXT}}">
+  <input type="password" name="password" placeholder="비밀번호" autocomplete="current-password" autofocus required>
+  {{ERROR}}
+  <button type="submit">들어가기</button>
+</form>
+</body>
+</html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "HtmlShare/1.0"
 
@@ -419,41 +469,70 @@ class Handler(BaseHTTPRequestHandler):
     def _text(self, code, msg):
         self._send(code, msg.encode("utf-8"), "text/plain; charset=utf-8")
 
-    def _auth_ok(self):
+    def _redirect(self, location, cookie=None):
+        self.send_response(303)
+        self.send_header("Location", location)
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    # ---------- 비밀번호 (로그인 화면 + 쿠키) ----------
+    def _logged_in(self):
         if not CONFIG["password"]:
             return True
-        h = self.headers.get("Authorization", "")
-        if h.startswith("Basic "):
-            try:
-                user, _, pw = base64.b64decode(h[6:]).decode("utf-8").partition(":")
-                user_ok = (not CONFIG["user"]) or hmac.compare_digest(user, CONFIG["user"])
-                if user_ok and hmac.compare_digest(pw, CONFIG["password"]):
-                    return True
-            except Exception:
-                pass
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="HTML Share", charset="UTF-8"')
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-        return False
+        cookies = {}
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            cookies[k] = v
+        return hmac.compare_digest(cookies.get(COOKIE_NAME, ""), session_token())
+
+    def _login_page(self, next_url="/", error=False):
+        page = LOGIN_HTML.replace("{{NEXT}}", html.escape(next_url, quote=True)) \
+            .replace("{{ERROR}}", '<p class="err">비밀번호가 맞지 않아요.</p>' if error else "")
+        self._send(401 if error else 200, page.encode("utf-8"), "text/html; charset=utf-8", nocache=True)
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path != "/login":
+            return self._text(404, "Not found")
+        length = min(int(self.headers.get("Content-Length") or 0), 10000)
+        form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+        pw = form.get("password", [""])[0]
+        nxt = safe_next(form.get("next", ["/"])[0])
+        if CONFIG["password"] and hmac.compare_digest(pw.encode("utf-8"), CONFIG["password"].encode("utf-8")):
+            cookie = "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax" % (COOKIE_NAME, session_token(), 60 * 60 * 24 * 30)
+            return self._redirect(nxt, cookie)
+        time.sleep(1)  # 무차별 대입 속도 늦추기
+        self._login_page(nxt, error=True)
 
     # ---------- 라우팅 ----------
     def do_GET(self):
-        if not self._auth_ok():
-            return
         url = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(url.path)
         query = urllib.parse.parse_qs(url.query)
 
+        if path == "/login":
+            if self._logged_in():
+                return self._redirect(safe_next(query.get("next", ["/"])[0]))
+            return self._login_page(safe_next(query.get("next", ["/"])[0]))
+        if path == "/logout":
+            return self._redirect("/login", "%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" % COOKIE_NAME)
+        if path == "/favicon.ico":
+            return self._send(204, b"", "image/x-icon")
+        if not self._logged_in():
+            if path.startswith("/api/"):
+                return self._send(401, b'{"error":"login"}', "application/json")
+            return self._redirect("/login?next=" + urllib.parse.quote(self.path, safe=""))
+
         if path in ("/", "/index.html"):
             return self._send(200, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8", nocache=True)
         if path == "/api/list":
-            body = json.dumps({"items": scan_files()}, ensure_ascii=False).encode("utf-8")
+            body = json.dumps({"items": scan_files(), "auth": bool(CONFIG["password"])}, ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8", nocache=True)
         if path.startswith("/files/"):
             return self._serve_file(path[len("/files/"):], query)
-        if path == "/favicon.ico":
-            return self._send(204, b"", "image/x-icon")
         self._text(404, "Not found")
 
     do_HEAD = do_GET
@@ -537,12 +616,11 @@ def main():
     ap.add_argument("--dir", default=str(here / "resources"), help="공유할 파일을 모아둘 폴더 (기본 ./resources)")
     ap.add_argument("--bind", default="0.0.0.0", help="바인드 주소 (기본 0.0.0.0 = 외부 접속 허용)")
     ap.add_argument("--password", default="", help="설정 시 접속할 때 비밀번호 요구")
-    ap.add_argument("--user", default="", help="아이디 (비우면 아무 아이디나 허용)")
     args = ap.parse_args()
 
     root = Path(args.dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    CONFIG.update(root=root, user=args.user, password=args.password)
+    CONFIG.update(root=root, password=args.password)
 
     try:
         httpd = ThreadingHTTPServer((args.bind, args.port), Handler)
@@ -595,11 +673,14 @@ INDEX_HTML = r"""<!doctype html>
   .t{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .m{font-size:12px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .empty{color:var(--muted);text-align:center;padding:60px 0;line-height:1.7}
+  #logout{margin-left:auto;font-size:13px;color:var(--muted);text-decoration:none}
+  #logout:hover{color:var(--accent)}
+  .hidden{display:none}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <header><h1>📄 HTML Share</h1><span id="count"></span></header>
+  <header><h1>📄 HTML Share</h1><span id="count"></span><a id="logout" href="/logout" class="hidden">로그아웃</a></header>
   <div class="tools">
     <input id="q" type="search" placeholder="제목·파일명 검색" autocomplete="off">
     <select id="sort"><option value="name">이름순</option><option value="new">최신순</option></select>
@@ -617,7 +698,9 @@ try { $("#sort").value = localStorage.getItem("hs-sort") || "name"; } catch(e) {
 async function load(){
   try{
     const r = await fetch("/api/list",{cache:"no-store"});
+    if(r.status === 401){ location.href = "/login"; return; }
     const d = await r.json();
+    $("#logout").classList.toggle("hidden", !d.auth);
     const sig = JSON.stringify(d.items);
     if(sig !== lastSig){ lastSig = sig; items = d.items; render(); }
   }catch(e){ $("#count").textContent = "· 서버 연결 끊김"; }
