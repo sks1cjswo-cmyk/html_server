@@ -8,6 +8,7 @@ http://<내 IP>:<포트> 로 접속해서 볼 수 있게 해주는 서버.
 - "_"로 시작하는 폴더(예: _assets)는 메뉴에 안 나오고 서빙만 됨 → 페이지용 css/js/이미지 보관용
 - 파일을 추가/삭제하면 메뉴가 자동 갱신 (10초 주기)
 - HTML이 참조하는 css/js/이미지도 상대경로로 함께 서빙
+- 마크다운(.md)은 보기 좋게 렌더링해서 표시 (원문은 주소 뒤 ?raw=1)
 - 선택: 비밀번호 보호 (--password)
 
 사용법:
@@ -99,6 +100,305 @@ def scan_files():
     return items
 
 
+# ---------------------------------------------------------------------------
+# 마크다운 → HTML (외부 패키지 없이 동작하는 간단한 렌더러)
+# 지원: 제목, 굵게/기울임/취소선, 인라인 코드, 코드 블록(```), 링크, 이미지,
+#       글머리/번호 목록(중첩), 체크리스트, 인용문, 표(정렬 포함), 구분선
+# ---------------------------------------------------------------------------
+MD_LIST_RE = re.compile(r"^( *)([-*+]|\d{1,9}[.)])[ \t]+(.*)$")
+MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*([\w+#.-]*)")
+MD_HEAD_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+MD_HR_RE = re.compile(r"^ {0,3}([-*_])(\s*\1){2,}\s*$")
+MD_TSEP_RE = re.compile(r"^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$")
+MD_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def _safe_url(url):
+    url = url.strip()
+    if re.match(r"^\s*(javascript|vbscript|data):", url, re.I) and not url.lower().startswith("data:image/"):
+        return "#"
+    return url.replace('"', "%22")
+
+
+def md_inline(s):
+    keep = []
+
+    def stash(html_piece):
+        keep.append(html_piece)
+        return "\x00%d\x00" % (len(keep) - 1)
+
+    s = MD_CODE_SPAN.sub(lambda m: stash("<code>" + html.escape(m.group(2).strip()) + "</code>"), s)
+    s = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|~>])", lambda m: stash(html.escape(m.group(1))), s)
+    s = html.escape(s, quote=False)
+    s = re.sub(r'!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"([^"]*)")?\s*\)',
+               lambda m: stash('<img src="%s" alt="%s">' % (_safe_url(m.group(2)), m.group(1).replace('"', "&quot;"))), s)
+    s = re.sub(r'\[([^\]]+)\]\(\s*([^)\s]+)(?:\s+"([^"]*)")?\s*\)',
+               lambda m: stash('<a href="%s">' % _safe_url(m.group(2))) + m.group(1) + stash("</a>"), s)
+    s = re.sub(r"&lt;(https?://[^\s&]+)&gt;", lambda m: stash('<a href="%s">%s</a>' % (_safe_url(m.group(1)), m.group(1))), s)
+    s = re.sub(r"\*\*(?!\s)(.+?)(?<!\s)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"(?<!\w)__(?!\s)(.+?)(?<!\s)__(?!\w)", r"<strong>\1</strong>", s)
+    s = re.sub(r"\*(?!\s)(.+?)(?<!\s)\*", r"<em>\1</em>", s)
+    s = re.sub(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", r"<em>\1</em>", s)
+    s = re.sub(r"~~(?!\s)(.+?)(?<!\s)~~", r"<del>\1</del>", s)
+    for _ in range(3):  # 중첩된 stash 복원
+        s = re.sub(r"\x00(\d+)\x00", lambda m: keep[int(m.group(1))], s)
+    return s
+
+
+def _md_block_start(line, nxt=""):
+    return bool(MD_FENCE_RE.match(line) or MD_HEAD_RE.match(line) or MD_HR_RE.match(line)
+                or line.lstrip().startswith(">") or MD_LIST_RE.match(line)
+                or ("|" in line and MD_TSEP_RE.match(nxt or "")))
+
+
+def _split_row(line):
+    line = line.strip()
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|") and not line.endswith("\\|"):
+        line = line[:-1]
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line)]
+
+
+def _slug(text, used):
+    base = re.sub(r"<[^>]+>", "", text)
+    base = re.sub(r"[^\w\- ]", "", html.unescape(base)).strip().lower().replace(" ", "-") or "section"
+    slug, n = base, 1
+    while slug in used:
+        n += 1
+        slug = "%s-%d" % (base, n)
+    used.add(slug)
+    return slug
+
+
+def md_blocks(lines, used):
+    out = []
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
+        nxt = lines[i + 1] if i + 1 < n else ""
+        if not line.strip():
+            i += 1
+            continue
+
+        m = MD_FENCE_RE.match(line)
+        if m:
+            fence, lang = m.group(1), m.group(2)
+            i += 1
+            code = []
+            while i < n and not lines[i].strip().startswith(fence[0] * len(fence)):
+                code.append(lines[i])
+                i += 1
+            i += 1
+            cls = ' class="language-%s"' % html.escape(lang) if lang else ""
+            label = '<span class="lang">%s</span>' % html.escape(lang) if lang else ""
+            out.append("<pre>%s<code%s>%s</code></pre>" % (label, cls, html.escape("\n".join(code))))
+            continue
+
+        m = MD_HEAD_RE.match(line)
+        if m:
+            lv = len(m.group(1))
+            inner = md_inline(m.group(2))
+            out.append('<h%d id="%s">%s</h%d>' % (lv, _slug(inner, used), inner, lv))
+            i += 1
+            continue
+
+        if MD_HR_RE.match(line):
+            out.append("<hr>")
+            i += 1
+            continue
+
+        if line.lstrip().startswith(">"):
+            quote = []
+            while i < n and lines[i].strip() and (lines[i].lstrip().startswith(">") or quote):
+                q = lines[i].lstrip()
+                if q.startswith(">"):
+                    q = q[1:]
+                    if q.startswith(" "):
+                        q = q[1:]
+                elif _md_block_start(lines[i]):
+                    break
+                quote.append(q)
+                i += 1
+            out.append("<blockquote>%s</blockquote>" % md_blocks(quote, used))
+            continue
+
+        if "|" in line and MD_TSEP_RE.match(nxt):
+            head = _split_row(line)
+            aligns = []
+            for c in _split_row(nxt):
+                left, right = c.startswith(":"), c.endswith(":")
+                aligns.append("center" if left and right else "right" if right else "left" if left else "")
+            i += 2
+            rows = []
+            while i < n and lines[i].strip() and "|" in lines[i]:
+                rows.append(_split_row(lines[i]))
+                i += 1
+
+            def cell(tag, txt, k):
+                al = aligns[k] if k < len(aligns) and aligns[k] else ""
+                st = ' style="text-align:%s"' % al if al else ""
+                return "<%s%s>%s</%s>" % (tag, st, md_inline(txt), tag)
+
+            h = "".join(cell("th", c, k) for k, c in enumerate(head))
+            b = "".join("<tr>%s</tr>" % "".join(cell("td", (r[k] if k < len(r) else ""), k) for k in range(len(head))) for r in rows)
+            out.append('<div class="table"><table><thead><tr>%s</tr></thead><tbody>%s</tbody></table></div>' % (h, b))
+            continue
+
+        m = MD_LIST_RE.match(line)
+        if m:
+            html_list, i = md_list(lines, i, used)
+            out.append(html_list)
+            continue
+
+        para = []
+        while i < n and lines[i].strip():
+            if para and _md_block_start(lines[i], lines[i + 1] if i + 1 < n else ""):
+                break
+            para.append(lines[i])
+            i += 1
+        parts = []
+        for k, p in enumerate(para):
+            br = p.endswith("  ") or p.endswith("\\")
+            p = p.strip().rstrip("\\")
+            parts.append(md_inline(p) + ("<br>" if br and k < len(para) - 1 else ""))
+        out.append("<p>%s</p>" % "\n".join(parts))
+    return "\n".join(out)
+
+
+def md_list(lines, i, used):
+    n = len(lines)
+    m = MD_LIST_RE.match(lines[i])
+    base = len(m.group(1))
+    ordered = m.group(2)[0].isdigit()
+    start = int(m.group(2)[:-1]) if ordered else 1
+    items = []
+    while i < n:
+        m = MD_LIST_RE.match(lines[i])
+        if not m or len(m.group(1)) != base or m.group(2)[0].isdigit() != ordered:
+            break
+        content_indent = len(m.group(1)) + len(m.group(2)) + 1
+        body = [m.group(3)]
+        i += 1
+        while i < n:
+            ln = lines[i]
+            if not ln.strip():
+                j = i
+                while j < n and not lines[j].strip():
+                    j += 1
+                if j < n and _indent(lines[j]) > base:
+                    body.append("")
+                    i = j
+                    continue
+                break
+            if _indent(ln) > base:
+                body.append(ln[min(_indent(ln), content_indent):])
+                i += 1
+                continue
+            if not _md_block_start(ln) and body[-1].strip():
+                body.append(ln.strip())  # 이어지는 줄
+                i += 1
+                continue
+            break
+        items.append(body)
+        # 같은 목록이 빈 줄 뒤에 이어지면 계속
+        j = i
+        while j < n and not lines[j].strip():
+            j += 1
+        if j < n and j != i:
+            m2 = MD_LIST_RE.match(lines[j])
+            if m2 and len(m2.group(1)) == base and m2.group(2)[0].isdigit() == ordered:
+                i = j
+
+    lis = []
+    is_task = False
+    for body in items:
+        first = body[0]
+        tm = re.match(r"^\[([ xX])\]\s+(.*)$", first)
+        prefix = ""
+        if tm:
+            is_task = True
+            checked = " checked" if tm.group(1) in "xX" else ""
+            prefix = '<input type="checkbox" disabled%s> ' % checked
+            body = [tm.group(2)] + body[1:]
+        inner = md_blocks(body, used)
+        if inner.startswith("<p>"):  # 짧은 목록은 <p> 없이
+            end = inner.index("</p>")
+            inner = inner[3:end] + inner[end + 4:]
+        lis.append('<li%s>%s%s</li>' % (' class="task"' if tm else "", prefix, inner))
+    tag = "ol" if ordered else "ul"
+    attrs = ' start="%d"' % start if ordered and start != 1 else ""
+    if is_task:
+        attrs += ' class="tasks"'
+    return "<%s%s>\n%s\n</%s>" % (tag, attrs, "\n".join(lis), tag), i
+
+
+def md_to_html(text):
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4).split("\n")
+    return md_blocks(lines, set())
+
+
+def md_page(title, text, filename):
+    body = md_to_html(text)
+    m = re.search(r"<h1[^>]*>(.*?)</h1>", body)
+    page_title = re.sub(r"<[^>]+>", "", m.group(1)) if m else title
+    return MD_TEMPLATE.replace("{{TITLE}}", html.escape(html.unescape(page_title))) \
+        .replace("{{RAW}}", urllib.parse.quote(filename) + "?raw=1") \
+        .replace("{{BODY}}", body)
+
+
+MD_TEMPLATE = r"""<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>
+  :root{--bg:#fff;--text:#1f2328;--muted:#656d76;--line:#d1d9e0;--soft:#f6f8fa;--accent:#0969da;--quote:#d0d7de}
+  @media (prefers-color-scheme:dark){:root{--bg:#0d1117;--text:#e6edf3;--muted:#9198a1;--line:#30363d;--soft:#161b22;--accent:#4493f8;--quote:#3d444d}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:16px/1.7 -apple-system,"Segoe UI","Malgun Gothic","Apple SD Gothic Neo",sans-serif}
+  .top{position:sticky;top:0;display:flex;justify-content:space-between;padding:10px 20px;background:var(--bg);border-bottom:1px solid var(--line);font-size:13px;z-index:1}
+  .top a{color:var(--muted);text-decoration:none}.top a:hover{color:var(--accent)}
+  article{max-width:860px;margin:0 auto;padding:32px 24px 80px;word-wrap:break-word}
+  h1,h2,h3,h4,h5,h6{line-height:1.3;margin:1.6em 0 .6em;font-weight:650}
+  h1{font-size:2em;padding-bottom:.3em;border-bottom:1px solid var(--line);margin-top:.2em}
+  h2{font-size:1.5em;padding-bottom:.3em;border-bottom:1px solid var(--line)}
+  h3{font-size:1.25em} h4{font-size:1.05em} h5,h6{font-size:.95em;color:var(--muted)}
+  p,ul,ol,blockquote,pre,.table{margin:0 0 1em}
+  a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+  ul,ol{padding-left:1.8em} li+li{margin-top:.25em} li>ul,li>ol{margin:.25em 0 0}
+  ul.tasks{list-style:none;padding-left:.4em} ul.tasks ul.tasks{padding-left:1.6em}
+  li.task input{margin:0 .4em 0 0;vertical-align:-1px}
+  code{font:.88em/1.5 ui-monospace,SFMono-Regular,Consolas,"D2Coding",monospace;background:var(--soft);padding:.15em .4em;border-radius:6px}
+  pre{position:relative;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:14px 16px;overflow:auto}
+  pre code{background:none;padding:0;font-size:.85em}
+  pre .lang{position:absolute;top:6px;right:10px;font-size:11px;color:var(--muted)}
+  blockquote{margin-left:0;padding:.1em 1em;color:var(--muted);border-left:4px solid var(--quote)}
+  blockquote>:last-child{margin-bottom:0}
+  hr{border:0;height:2px;background:var(--line);margin:2em 0}
+  img{max-width:100%;border-radius:6px}
+  .table{overflow-x:auto}
+  table{border-collapse:collapse;min-width:50%}
+  th,td{border:1px solid var(--line);padding:7px 13px}
+  th{background:var(--soft);font-weight:600}
+  tbody tr:nth-child(even){background:var(--soft)}
+  del{color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="top"><a href="/">← 목록</a><a href="{{RAW}}">원문 보기</a></div>
+<article>
+{{BODY}}
+</article>
+</body>
+</html>
+"""
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "HtmlShare/1.0"
 
@@ -141,7 +441,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._auth_ok():
             return
-        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(url.path)
+        query = urllib.parse.parse_qs(url.query)
 
         if path in ("/", "/index.html"):
             return self._send(200, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8", nocache=True)
@@ -149,14 +451,14 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps({"items": scan_files()}, ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8", nocache=True)
         if path.startswith("/files/"):
-            return self._serve_file(path[len("/files/"):])
+            return self._serve_file(path[len("/files/"):], query)
         if path == "/favicon.ico":
             return self._send(204, b"", "image/x-icon")
         self._text(404, "Not found")
 
     do_HEAD = do_GET
 
-    def _serve_file(self, rel):
+    def _serve_file(self, rel, query=None):
         root = CONFIG["root"]
         if any(part.startswith(".") for part in Path(rel).parts):
             return self._text(404, "Not found")
@@ -169,6 +471,19 @@ class Handler(BaseHTTPRequestHandler):
             target = target / "index.html"
         if not target.is_file():
             return self._text(404, "Not found")
+
+        # 마크다운은 보기 좋게 렌더링 (원문은 ?raw=1)
+        if target.suffix.lower() == ".md" and not (query or {}).get("raw"):
+            try:
+                data = target.read_bytes()
+            except OSError:
+                return self._text(500, "Read error")
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = data.decode("cp949", "replace")
+            page = md_page(target.stem, text, target.name)
+            return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8", nocache=True)
 
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         if target.suffix.lower() in HTML_EXTS:
